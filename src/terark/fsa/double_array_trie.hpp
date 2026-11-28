@@ -1,6 +1,8 @@
 #pragma once
 
 #include <terark/util/autofree.hpp>
+#include <terark/smallmap.hpp>
+#include "hopcroft.hpp"
 #include <terark/util/throw.hpp>
 #include <limits.h>
 #include "fsa.hpp"
@@ -122,6 +124,72 @@ public:
 	size_t mem_size() const override { return sizeof(State) * states.size(); }
 
 	bool is_term(state_id_t s) const { return states[s].is_term(); }
+
+	// DA trie has no zpath states; inline the transition, no MatchContext.
+	bool accept(fstring str) const { return accept(str, IdentityTR()); }
+	template<class TR>
+	bool accept(fstring str, TR tr) const {
+		const State* const st = states.data();
+		size_t curr = initial_state;
+		for (size_t i = 0; i < str.size(); ++i) {
+			size_t next = st[curr].child0() + (unsigned char)tr(str[i]);
+			if (st[next].parent() != curr) return false;
+			curr = next;
+		}
+		return st[curr].is_term();
+	}
+	template<class TR>
+	bool accept(fstring str, TR* tr) const { return accept(str, *tr); }
+
+	// A DA trie is its own reverse DFA: one parent edge per non-root state.
+	template<class Au2>
+	void trie_dfa_minimize(Au2& minimized) const {
+		typedef Hopcroft<state_id_t> HopcroftT;
+		typedef smallmap<typename HopcroftT::Splitter> ch_to_invset_t;
+		HopcroftT H(*this);
+		H.refine([this](state_id_t curr, ch_to_invset_t& mE) {
+			if (terark_likely(curr != initial_state)) {
+				state_id_t p  = states[curr].parent();
+				state_id_t ch = curr - states[p].child0();
+				TERARK_ASSERT_LT(ch, sigma);
+				mE.bykey((auchar_t)ch).insert(p);
+			}
+		});
+		collapse_trie(H, minimized);
+	}
+
+private:
+	// One parent edge per state becomes one minimised transition.
+	template<class Au2>
+	void collapse_trie(Hopcroft<state_id_t>& H, Au2& minimized) const {
+		size_t min_size = H.P.size();
+		H.P.clear(); // partition array no longer needed
+		minimized.resize_states(min_size);
+		// Hoist the group-list base pointer: avoids reloading H.L.data()
+		// (and the H object) on every access in the loop below.
+		typename Hopcroft<state_id_t>::Elem* const L = H.L.data();
+		assert(L[initial_state].blid == 0);
+		const State* const st = states.data();
+		// Root: no incoming edge, only its accept bit.
+		if (st[initial_state].is_term())
+			minimized.set_term_bit(L[initial_state].blid);
+		// Every other state has exactly one incoming edge p --ch--> s, which
+		// becomes group(p) --ch--> group(s); the same pass sets the accept
+		// bit.  DA's for_each_move (which scans the child range) is not used.
+		for (size_t s = 1; s < states.size(); ++s) {
+			if (st[s].is_free()) continue;
+			state_id_t bs = L[s].blid; // load once
+			if (st[s].is_term()) minimized.set_term_bit(bs);
+			state_id_t p  = st[s].parent();
+			state_id_t ch = state_id_t(s) - st[p].child0();
+			TERARK_ASSERT_LT(ch, sigma);
+			state_id_t old = minimized.add_move(L[p].blid, bs, (auchar_t)ch);
+			assert(nil_state == old || old == bs);
+			(void)old;  // used only by assert in debug builds
+		}
+	}
+public:
+
 	bool is_free(state_id_t s) const { return states[s].is_free(); }
 	bool is_pzip(state_id_t s) const { return false; }
 
